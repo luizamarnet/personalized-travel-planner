@@ -5,7 +5,7 @@ from datetime import date, datetime
 from html import escape
 from urllib.parse import urlparse
 
-from travel_agent.schemas import Itinerary, ItineraryItemType
+from travel_agent.schemas import Activity, Itinerary, ItineraryItemType, Preference
 
 
 ITEM_STYLES = {
@@ -272,8 +272,102 @@ def _render_item(item) -> str:
     </article>
     """
 
+def _render_additional_activities(
+    unscheduled_activities: dict[Preference, list[Activity]],
+) -> str:
+    """Render selected activities that were not scheduled."""
 
-def render_itinerary_html(itinerary: Itinerary) -> str:
+    priority_order = [
+        Preference.ABSOLUTELY,
+        Preference.SOUNDS_GOOD,
+        Preference.MAYBE,
+    ]
+
+    sections = []
+
+    for preference in priority_order:
+        activities = unscheduled_activities.get(preference, [])
+
+        if not activities:
+            continue
+
+        activity_items = []
+
+        for activity in activities:
+            location = (
+                f'<span>{_safe_text(activity.location)}</span>'
+                if activity.location
+                else ""
+            )
+
+            source_url = _safe_url(activity.source_url)
+
+            source = (
+                f'<a href="{source_url}" target="_blank" '
+                'rel="noopener noreferrer">Source ↗</a>'
+                if source_url
+                else ""
+            )
+
+            activity_items.append(
+                f"""
+                <li class="unscheduled-activity">
+                    <strong>{_safe_text(activity.name)}</strong>
+                    <span>{_safe_text(activity.category)}</span>
+                    {location}
+                    <p>{_safe_text(activity.description)}</p>
+                    {source}
+                </li>
+                """
+            )
+
+        sections.append(
+            f"""
+            <section class="priority-section">
+                <h3>{_safe_text(preference.value)}</h3>
+                <ul>
+                    {"".join(activity_items)}
+                </ul>
+            </section>
+            """
+        )
+
+    if not sections:
+        return ""
+
+    return f"""
+        <section class="additional-section">
+            <h2>Selected Activities Not Scheduled</h2>
+            <p>
+                These activities were selected by you but could not
+                be included in the generated itinerary.
+            </p>
+            {"".join(sections)}
+        </section>
+    """
+
+def _render_warnings(warnings: list[str]) -> str:
+    """Render planning warnings."""
+
+    if not warnings:
+        return ""
+
+    items = "".join(
+        f"<li>{_safe_text(warning)}</li>"
+        for warning in warnings
+    )
+
+    return f"""
+        <section class="additional-section">
+            <h2>Planning Notes</h2>
+            <ul>{items}</ul>
+        </section>
+    """
+
+def render_itinerary_html(
+        itinerary: Itinerary, 
+        unscheduled_activities: dict[Preference, list[Activity]] | None = None,
+    ) -> str:
     """Convert an Itinerary object into a styled HTML page."""
 
     days_html = []
@@ -499,6 +593,44 @@ def render_itinerary_html(itinerary: Itinerary) -> str:
                 color: var(--body-text-color-subdued);
             }
 
+            .additional-section {
+                padding: 24px;
+                margin-top: 24px;
+                border-radius: 18px;
+                background: var(--block-background-fill);
+                border: 1px solid var(--border-color-primary);
+            }
+
+            .additional-section h2 {
+                font-size: 21px;
+                margin-top: 0;
+            }
+
+            .priority-section {
+                margin-top: 20px;
+            }
+
+            .priority-section h3 {
+                font-size: 16px;
+            }
+
+            .unscheduled-activity {
+                margin-bottom: 16px;
+                line-height: 1.6;
+            }
+
+            .unscheduled-activity span {
+                display: block;
+                font-size: 12px;
+                color: var(--body-text-color-subdued);
+            }
+
+            .unscheduled-activity a {
+                color: var(--link-text-color);
+                text-decoration: none;
+                font-size: 13px;
+            }
+
             @media (min-width: 650px) {
                 .timeline-item {
                     grid-template-columns: 1fr;
@@ -567,6 +699,14 @@ def render_itinerary_html(itinerary: Itinerary) -> str:
             '</div>'
         )
 
+    unscheduled_html = _render_additional_activities(
+        unscheduled_activities or {}
+    )
+
+    warnings_html = _render_warnings(
+        itinerary.warnings or {}
+    )
+
 
     return f"""
     <div class="travel-plan">
@@ -585,6 +725,14 @@ def render_itinerary_html(itinerary: Itinerary) -> str:
         <div class="days-container">
             {"".join(days_html)}
         </div>
+
+
+   
+
+        {unscheduled_html}
+
+        {warnings_html}
+
     </div>
 
     {style}

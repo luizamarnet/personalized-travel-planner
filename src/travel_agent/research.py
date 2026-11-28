@@ -24,7 +24,7 @@ from langchain_azure_ai.tools.builtin import WebSearchTool
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from langchain_core.messages import SystemMessage, HumanMessage
 
-from travel_agent.schemas import Activity, ActivityData, ActivityEnrichmentResult, ActivityExtraction
+from travel_agent.schemas import Activity, ActivityData, ActivityEnrichmentData, ActivityEnrichmentResult, ActivityExtraction
 
 
 
@@ -476,6 +476,28 @@ def enriched_activity(
 
     return enriched_activities
 
+
+def split_text_into_batches(
+    text: str,
+    batch_size: int = 12_000,
+    overlap: int = 4_500,
+) -> list[str]:
+    """Split research text into overlapping batches."""
+    batches = []
+    start = 0
+
+    while start < len(text):
+        end = min(start + batch_size, len(text))
+        batches.append(text[start:end])
+
+        if end == len(text):
+            break
+
+        start = end - overlap
+
+    return batches
+
+
     
 def search_activities(
     destination: str,
@@ -530,6 +552,34 @@ def search_activities(
     - estimated_price
     - special_notes
     - source_url
+
+    FOOD AND DINING EXPERIENCES:
+
+    If food-related places and experiences that can serve as
+    alternatives to regular meals in the itinerary are identified, they should be marked as item type MEAL.
+
+    Examples include:
+    - Restaurants and traditional eateries
+    - Cafés, bakeries and confectioneries
+    - Food markets and gastronomic halls
+    - Traditional food experiences
+    - Other food-related establishments worth visiting.
+
+    For these suggestions:
+    - Set type = "meal".
+    - Assign an appropriate meal_type:
+      "breakfast", "lunch", "snack", or "dinner".
+    - Consider the establishment's typical offering and the
+      experience it provides when assigning meal_type.
+    - Include only places that can reasonably replace a meal
+      or snack in the itinerary.
+
+    For other tourist and leisure experiences:
+    - Set type = "activity".
+    - Set meal_type = null.
+
+    A food-related place must not be classified as an activity
+    simply because it is famous or historically significant.
 
     RESEARCH RULES:
 
@@ -590,29 +640,100 @@ def search_activities(
     
     research_result = research_model.invoke(messages)
 
+    # Keep only the actual research text, excluding reasoning and tool blocks.
+    research_text = "\n\n".join(
+        block.get("text", "")
+        for block in research_result.content
+        if block.get("type") == "text" and block.get("text")
+    )
+    logger.info("Extracted research_text length: %s", len(research_text))
+    logger.info("Extracted research_text preview: %r", research_text[:3000])
+
+    research_batches = split_text_into_batches(research_text)
+
+    
     extraction_model = model.with_structured_output(
         ActivityExtraction,
         method="function_calling",
+        include_raw=True,
     )
 
-    activities = extraction_model.invoke([
-        SystemMessage(content="""
-            You are a data extraction assistant.
+   
+    extracted_activities: list[Activity] = []
+    existing_activities: list[dict] = []
 
-            Extract tourist activities from the provided research.
-            Follow the ActivityExtraction schema strictly.
 
-            Never invent missing information.
-            Use only information supported by the research.
-            Use None for unavailable optional fields.
-        """),
-        HumanMessage(content=f"""
-            Extract the activities from this research:
 
-            {research_result.content}
-        """) ])
+    for batch_number, batch in enumerate(research_batches, start=1):
 
-    
+        logger.info(
+            "Extracting activities from research batch %d/%d (%d characters)",
+            batch_number,
+            len(research_batches),
+            len(batch),
+        )
+
+        extraction_result = extraction_model.invoke([
+            SystemMessage(content="""
+                You are a data extraction assistant.
+
+                Extract tourist activities from the provided research.
+                Follow the ActivityExtraction schema strictly.
+
+                Classification rules:
+                - Use type = "activity" for tourist and leisure activities.
+                - Use type = "meal" for food-related places and experiences
+                that can replace a regular meal or snack.
+                - For meals, assign meal_type as one of:
+                "breakfast", "lunch", "snack", or "dinner".
+                - For activities, meal_type must be null.
+
+                Never invent missing information.
+                Use only information supported by the research.
+                Use None for unavailable optional fields.
+
+                Keep descriptions and special notes concise.
+                Do not include duplicate activities.
+            """),
+            HumanMessage(content=f"""
+                Extract the activities from this research batch.
+
+                Research:
+                {batch}
+
+                Already extracted activities:
+                {json.dumps(existing_activities, ensure_ascii=False)}
+
+                Do not extract activities that are already present.
+                Avoid duplicates with different names that refer to the same
+                place or experience.
+            """),
+        ])
+
+        parsed = extraction_result["parsed"]
+
+        if parsed is None:
+            raw = extraction_result["raw"]
+            raise ValueError(
+                f"Activity extraction failed at batch {batch_number}. "
+                f"Finish reason: {raw.response_metadata.get('finish_reason')}. "
+                f"Invalid tool calls: {raw.invalid_tool_calls}"
+            )
+
+        extracted_activities.extend(parsed.activities)
+
+        existing_activities = [
+            activity.model_dump(mode="json")
+            for activity in extracted_activities
+        ]
+
+    logger.info(
+        "Extracted %d activities from %d research batches",
+        len(extracted_activities),
+        len(research_batches),
+    )
+
+    activities = ActivityExtraction(activities=extracted_activities)
 
     # Step 4: Search and download images individually.
     enriched_activities: list[Activity] = []

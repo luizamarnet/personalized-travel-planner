@@ -235,6 +235,7 @@ class TripPreferences(BaseModel):
     departure_time: time | None = None
     departure_location: str | None = None
     arrival_mode: str | None = None
+    departure_mode: str | None = None
 
     # Travel costs
     travel_cost: float | None = Field(default=None, ge=0)
@@ -488,17 +489,7 @@ class ItineraryItem(BaseModel):
     # Used only for meal items.
     meal_details: MealDetails | None = None
 
-    # Estimated costs.
-    estimated_cost_per_person: float | None = Field(
-        default=None,
-        ge=0,
-    )
-    estimated_cost_total: float | None = Field(
-        default=None,
-        ge=0,
-    )
-    currency: str | None = None
-
+    
     # Transportation details.
     transport_mode: str | None = None
     transport_from: str | None = None
@@ -640,6 +631,20 @@ class DayPlan(BaseModel):
         default=None,
         ge=0,
     )
+
+    estimated_cost_total_minimum: float | None = Field(
+        default=None,
+        ge=0,
+    )
+
+    estimated_cost_total_maximum: float | None = Field(
+        default=None,
+        ge=0,
+    )
+
+    currency: str | None = None
+
+    activity_costs_incomplete: bool = False
 
     walking_minutes_total: int | None = Field(
         default=None,

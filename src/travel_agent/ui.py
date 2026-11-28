@@ -264,6 +264,8 @@ def discover_activities(
     # 1. Save the current questionnaire values.
     field_names = [
         "traveling_with_kids",
+        "children",
+        "adults",
         "arrival_date",
         "arrival_time",
         "arrival_location",
@@ -464,6 +466,9 @@ def create_itinerary(
             activities=selected_activities,
         )
 
+        itinerary = None
+        unscheduled_activities = {}
+
         # 4. Generate the itinerary and stream progress updates.
         for result in generate_itinerary(planning_input):
 
@@ -477,13 +482,26 @@ def create_itinerary(
                 continue
 
             # 5. The final result is the complete Itinerary object.
-            itinerary = result
+            itinerary, unscheduled_activities = result
+
+            if itinerary is None:
+                raise RuntimeError(
+                    "Itinerary generation finished without a result."
+                )
 
         # 6. Render the itinerary HTML.
-        html_output = render_itinerary_html(itinerary)
+        html_output = render_itinerary_html(itinerary, unscheduled_activities)
 
         # 7. Save the itinerary in the session state.
         state["itinerary"] = itinerary.model_dump(mode="json")
+        state["unscheduled_activities"] = {
+            preference.value: [
+                activity.model_dump(mode="json")
+                for activity in activities
+            ]
+            for preference, activities
+            in unscheduled_activities.items()
+        }
 
         # 8. Create a standalone HTML document.
         document = f"""<!DOCTYPE html>
@@ -702,6 +720,18 @@ def build_app() -> gr.Blocks:
             value=False,
         )
 
+        with gr.Row():
+            n_adults = gr.Number(
+                label="number of adults travelling together",
+                minimum=1,
+                value=1,
+            )
+            n_children = gr.Number(
+                label="number of children travelling together",
+                minimum=0,
+                value=None,
+            )
+
         # B. Dates and arrival
 
         gr.Markdown("## B · Dates and arrival")
@@ -797,6 +827,7 @@ def build_app() -> gr.Blocks:
         activities_budget = gr.Number(
             label="Activities whole-trip ceiling",
             minimum=0,
+            value=None,
         )
 
     
@@ -894,6 +925,8 @@ def build_app() -> gr.Blocks:
         save_inputs = [
             app_state,
             traveling_with_kids,
+            n_children,
+            n_adults,
             arrival_date,
             arrival_time,
             arrival_location,

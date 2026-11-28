@@ -17,6 +17,7 @@ from collections import Counter
 from datetime import timedelta
 
 from travel_agent.schemas import (
+    Activity,
     DayOutline,
     DayPlan,
     Itinerary,
@@ -169,8 +170,55 @@ attractions, routes, distances, or travel durations.
 
 10. Every activity can be assigned to at most one day.
 
+11. For each day, pay attention to the open hours of the activities, and make sure 
+that activities assigned to the same day can be performed withon opening hours and spending the 
+recommended visiting amount of time, even when accounting for transportation time between activities.
+
+OPENING HOURS AND DATE COMPATIBILITY:
+
+Before assigning an activity to a date, check its supplied
+opening hours against the actual calendar date.
+
+1. Determine the weekday of each date.
+2. Check whether the activity is open on that weekday.
+3. Do not assign an activity to a date when it is explicitly closed.
+4. Consider seasonal schedules and date-specific opening hours
+   whenever provided.
+5. Prefer dates when the activity is confirmed to be open.
+6. If the opening hours are unknown or incomplete, do not assume
+   the activity is open. Include a warning when relevant.
+7. Do not assign an activity to a date merely because it is
+   geographically convenient.
+
+An activity's opening hours are a scheduling constraint,
+not just descriptive information.
+
 ==================================================
-3. UNPLANNED ACTIVITIES
+3. STRICT ACTIVITY BUDGET
+==================================================
+
+The activity budget is a hard constraint, not a spending target or a soft preference.
+
+You MUST ensure that the sum of the minimum estimated costs of all selected activities does not exceed the available activity budget.
+
+Follow these rules:
+
+1. Prioritise activities marked as `ABSOLUTELY`, but do not assume that every such activity must be included if doing so makes the itinerary exceed the budget.
+2. If the minimum estimated cost exceeds the budget, remove or replace paid activities until the total minimum estimated cost fits within the budget.
+3. Preserve free activities whenever possible.
+4. Prefer free or lower-cost alternatives that match the traveller's interests and preferences.
+5. Do not remove activities simply because their maximum estimated cost exceeds the budget. The budget constraint is evaluated using minimum estimated costs only.
+6. Activities with a known minimum cost must be included in the budget calculation even if their maximum cost is unknown.
+7. Do not invent discounts, free admission, ticket combinations, or lower prices to make the itinerary fit the budget.
+8. Do not exceed the budget in an attempt to preserve all preferred activities.
+
+Before returning the outline, calculate the total minimum estimated activity cost and verify that it is within the available budget.
+
+If the budget cannot accommodate all preferred activities, prioritise them according to user preference and cost, and explain which activities were excluded or replaced.
+   
+
+==================================================
+4. UNPLANNED ACTIVITIES
 ==================================================
 
 Activities that cannot reasonably fit into the trip
@@ -184,7 +232,7 @@ in either:
 Never invent new activity IDs.
 
 ==================================================
-4. IMPORTANT RESTRICTIONS
+5. IMPORTANT RESTRICTIONS
 ==================================================
 
 Do NOT generate:
@@ -202,7 +250,7 @@ These responsibilities belong to the subsequent
 daily schedule generation stage.
 
 ==================================================
-5. OUTPUT REQUIREMENTS
+6. OUTPUT REQUIREMENTS
 ==================================================
 
 Return one complete ItineraryOutline object matching
@@ -220,6 +268,8 @@ The outline must represent a coherent trip.
 
 Consider the entire trip when distributing activities.
 Do not optimize each day independently.
+
+
 """
 
 
@@ -385,6 +435,56 @@ IMPORTANT:
 - FREE_TIME items MUST NOT have an activity_id.
 - Do not invent activities to fill empty periods.
 
+FOOD-RELATED ACTIVITIES AND MEALS:
+
+Classify items according to their primary purpose, not merely
+according to their name or location.
+
+Use MEAL when the primary purpose is to:
+
+Have breakfast, lunch, dinner or a snack.
+
+Visit a restaurant, café, bakery or patisserie primarily to eat.
+
+Purchase food as part of a normal meal or food break.
+
+Use ACTIVITY when the primary purpose is a distinct
+tourism or cultural experience, such as:
+
+A guided food tour.
+
+A cooking class.
+
+A structured food tasting experience.
+
+A researched gastronomic experience that is itself
+an attraction.
+
+Examples:
+
+Having lunch at Bouillon Chartier: MEAL.
+
+Having pastries at Ladurée as a food break: MEAL.
+
+Participating in a guided pastry-making workshop: ACTIVITY.
+
+Visiting a food market as a cultural attraction: ACTIVITY.
+
+IMPORTANT:
+
+Restaurant and food-break expenses must not be represented
+as ACTIVITY costs.
+
+Every MEAL item must contain MealDetails.
+
+Do not create an ACTIVITY item just because a restaurant
+or bakery appears in the supplied activities list.
+
+If an activity is primarily a meal, classify it as MEAL,
+even if it has an activity ID.
+
+Do not count meal expenses against the activities budget.
+
 ==================================================
 4. ACTIVITY DETAILS
 ==================================================
@@ -425,7 +525,8 @@ IMPORTANT: ACTIVITY UNIQUENESS
 5. TIME MANAGEMENT
 ==================================================
 
-1. Schedule activities in realistic time slots.
+1. Schedule activities in realistic time slots that satisfy
+all supplied opening-hour restrictions and visit durations.
 2. Use reasonable start and end times.
 3. Avoid overlapping items.
 4. Include sufficient time for meals and breaks.
@@ -450,6 +551,54 @@ IMPORTANT: ACTIVITY UNIQUENESS
 
 12. If the available information does not support a full day
     of activities, include free time rather than inventing plans.
+
+==================================================
+5. TIME MANAGEMENT AND OPENING HOURS
+==================================================
+
+
+OPENING HOURS ARE HARD CONSTRAINTS.
+
+For every ACTIVITY, determine whether the complete visit can fit
+within the opening hours supplied in the original activity data.
+
+Follow this procedure for each activity:
+
+1. Determine the actual weekday of the scheduled calendar date.
+2. Retrieve the opening hours for that exact weekday.
+3. Check whether the activity is explicitly closed on that date.
+4. Calculate the proposed visit end time using the required visit duration.
+5. Confirm that the entire visit fits within the opening interval.
+6. Consider any date-specific or seasonal restrictions.
+
+STRICT RULES:
+
+- Never schedule an activity on a day when it is explicitly closed.
+- Never start a visit before opening time.
+- Never finish a visit after closing time.
+- Never assume that opening hours are identical across weekdays.
+- Never use opening hours from a different weekday.
+- Never shorten the required visit duration just to make an activity fit.
+- Never ignore date-specific closures or seasonal schedules.
+
+WHEN OPENING HOURS ARE UNKNOWN:
+
+- Do not invent opening or closing times.
+- Do not claim that the activity is confirmed to be open.
+- You may create a provisional time slot only if there is no
+  supplied information indicating that the activity is closed.
+- Add a warning that opening hours must be verified.
+
+WHEN AN ACTIVITY CANNOT FIT:
+
+- Do not force it into the day.
+- Explain the exact scheduling conflict.
+- Do not silently move it to another date.
+- Do not replace it with an invented activity.
+
+Before returning the DayPlan, perform a final opening-hours
+check for every ACTIVITY item.
+
 
 ==================================================
 6. GEOGRAPHICAL ORGANIZATION
@@ -745,7 +894,7 @@ def _validate_itinerary_outline(
     ]
 
     if duplicate_dates:
-        raise ValueError(
+        raise ItineraryGenerationError(
             f"Duplicate dates in itinerary outline: {duplicate_dates}."
         )
 
@@ -778,7 +927,7 @@ def _validate_itinerary_outline(
     )
 
     if unknown_assigned_ids:
-        raise ValueError(
+        raise ItineraryGenerationError(
             "The outline contains unknown activity IDs: "
             f"{sorted(unknown_assigned_ids)}."
         )
@@ -793,7 +942,7 @@ def _validate_itinerary_outline(
     ]
 
     if duplicate_assigned_ids:
-        raise ValueError(
+        raise ItineraryGenerationError(
             "Activities assigned more than once: "
             f"{duplicate_assigned_ids}."
         )
@@ -808,7 +957,7 @@ def _validate_itinerary_outline(
     ]
 
     if duplicate_unplanned_ids:
-        raise ValueError(
+        raise ItineraryGenerationError(
             "Duplicate IDs in unplanned_activity_ids: "
             f"{duplicate_unplanned_ids}."
         )
@@ -818,7 +967,7 @@ def _validate_itinerary_outline(
     )
 
     if unknown_unplanned_ids:
-        raise ValueError(
+        raise ItineraryGenerationError(
             "Unknown IDs in unplanned_activity_ids: "
             f"{sorted(unknown_unplanned_ids)}."
         )
@@ -829,7 +978,7 @@ def _validate_itinerary_outline(
     )
 
     if overlapping_ids:
-        raise ValueError(
+        raise ItineraryGenerationError(
             "Activities cannot be both scheduled and unplanned: "
             f"{sorted(overlapping_ids)}."
         )
@@ -844,7 +993,7 @@ def _validate_itinerary_outline(
     )
 
     if missing_activity_ids:
-        raise ValueError(
+        raise ItineraryGenerationError(
             "The following activities were not assigned to any day "
             "or included in unplanned_activity_ids: "
             f"{sorted(missing_activity_ids)}."
@@ -854,7 +1003,7 @@ def _validate_itinerary_outline(
     # 9.1. Validate the activity budget.
     activity_budget = _calculate_activities_budget(preferences)
     target_currency = (
-        preferences.currency or "EUR"
+        preferences.currency.split(" - ")[0].strip() or "EUR"
     ).upper()
 
     if activity_budget is not None:
@@ -868,7 +1017,7 @@ def _validate_itinerary_outline(
 
         else:
             traveler_count = preferences.adults + preferences.children
-
+            print("traveler_count : ", traveler_count )
             activities_by_id = {
                 activity.id: activity
                 for activity in planning_input.activities
@@ -912,13 +1061,44 @@ def _validate_itinerary_outline(
                 if warning not in outline.warnings:
                     outline.warnings.append(warning)
 
+
             elif estimated_minimum > activity_budget:
-                raise ValueError(
+                costs_to_fix =[]
+                
+                for activity in assigned_activities:
+                    minimum, maximum, unknown = _get_activity_cost_range(
+                        activity=activity,
+                        target_currency=target_currency,
+                        traveler_count=traveler_count,
+                    )
+                    costs_to_fix.append(
+                        f"- {activity.name} | "
+                        f"preference={activity.preference} | "
+                        f"minimum={minimum} | "
+                        f"maximum={maximum} | "
+                        f"unknown={unknown}"
+                    )
+
+                    logger.info(
+                        "Budget item | %s | preference=%s | "
+                        "minimum=%s | maximum=%s | unknown=%s",
+                        activity.name,
+                        activity.preference,
+                        minimum,
+                        maximum,
+                        unknown,
+                    )
+
+                raise ItineraryGenerationError(
                     f"The minimum known activity cost "
                     f"({estimated_minimum:.2f} {target_currency}) "
                     f"exceeds the available activity budget "
                     f"({activity_budget:.2f} {target_currency}). "
                     "Redistribute activities to fit the budget."
+                    "Costs Information:\n"
+                    + "\n".join(costs_to_fix)
+                        
+                  
                 )
 
             else:
@@ -1139,6 +1319,13 @@ def _get_activity_price_range(
 
     for option in pricing.options:
 
+        if not option.mandatory:
+            continue
+
+        if option.pricing_basis != "per_person":
+            has_unknown_option = True
+            continue
+
         # Only per-person prices can be used directly.
         if option.pricing_basis != "per_person":
             has_unknown_option = True
@@ -1186,8 +1373,8 @@ def _get_activity_price_range(
 
     # An unknown alternative could be cheaper than the known options.
     # Do not claim a reliable minimum in that case.
-    if has_unknown_option:
-        minimum = None
+    '''if has_unknown_option:
+        minimum = None'''
 
     if pricing.status == "partially_free":
         minimum = 0.0
@@ -1246,7 +1433,7 @@ def _validate_generated_itinerary(
     traveler_count = preferences.adults + preferences.children
 
     target_currency = (
-        preferences.currency or "EUR"
+        preferences.currency.split(" - ")[0].strip() or "EUR"
     ).upper()
 
     # Reject mismatches before restoring canonical values.
@@ -1569,6 +1756,11 @@ Do not rewrite the itinerary. Return only the review result.
 
 Mark is_valid=false for material issues, including:
 - Activity IDs that do not exactly match supplied activity IDs.
+- Activities scheduled on weekdays when they are explicitly closed.
+- Activities scheduled before opening or after closing time.
+- Visits whose complete duration does not fit within opening hours.
+- Opening hours taken from the wrong weekday.
+- Date-specific or seasonal closures that were ignored.
 - Duplicate scheduled activities or activities neither scheduled nor unplanned.
 - Destination, timezone, or dates that conflict with the input.
 - Schedule conflicts with arrival/departure times or user preferences.
@@ -1576,6 +1768,17 @@ Mark is_valid=false for material issues, including:
   routes, travel durations, or restaurant details.
 - Meals without MealDetails, or fabricated restaurant information.
 - Material conflicts with accessibility, walking limits, or budget.
+- The budget only needs to be bigger than the minimum estimated price for the entire group, the highest estimated price can pass the budget.
+
+For every ACTIVITY item, compare:
+1. The actual calendar date and weekday.
+2. The original activity opening hours for that weekday.
+3. The scheduled start_time and end_time.
+4. The estimated visit duration.
+
+Do not reject an activity solely because opening hours are unknown.
+Instead, check whether the itinerary includes an appropriate warning.
+Never accept a schedule that contradicts explicitly supplied opening hours.
 
 Do not reject correctly unknown/null optional information or warnings
 that explain what still needs research.
@@ -1603,6 +1806,8 @@ If invalid, return concise, actionable corrections in issues.
 
 def _build_planne_outliner_generation_messages(
     planning_input: ItineraryPlanningInput,
+    budget: float,
+    currency: str,
     previous_issues: list[str] | None = None,
 ) -> list:
     """Build generation messages, including feedback from a failed attempt."""
@@ -1616,10 +1821,22 @@ def _build_planne_outliner_generation_messages(
     user_content = (
         "Create an outline of a travel itinerary using the following "
         "planning data.\n\n"
-        "Return a object matching the given schema. "
-        "Keep the output concise enough to fit in one response "
-        "Avoid repetitive free-time or transport items. Do not repeat "
-        "information already present in the input.\n\n"
+        "Return an object matching the supplied schema.\n\n"
+        "Keep the output concise. Avoid repetitive free-time "
+        "or transport items.\n\n"
+        "The activity budget is "
+        f"{budget:.2f} {currency} for the entire group of "
+        f"{planning_input.preferences.adults + planning_input.preferences.children} "
+        "travelers.\n"
+        "It applies only to items classified as ACTIVITY, not MEAL.\n"
+        "The sum of the minimum known group costs of scheduled ACTIVITY "
+        "items must not exceed this budget.\n\n"
+        "Prioritize activities marked Absolutely!, then Sounds good, "
+        "then Maybe. If necessary, leave lower-priority and more expensive "
+        "activities unplanned.\n\n"
+        "Never modify activity prices to fit the budget.\n"
+        "Never schedule an activity if its minimum group cost would "
+        "cause the budget to be exceeded.\n\n"
         "SCHEMA:\n"
         f"{schema_json}\n\n"
         f"{format_planning_input(planning_input)}"
@@ -1686,9 +1903,21 @@ def _build_daily_schedule_generation_messages(
 
     if previous_issues:
         user_content += (
-            "\n\nThe previous attempt was rejected. Correct ALL of these "
-            "specific issues in the new schedule:\n- "
-            + "\n- ".join(previous_issues)
+            "\n\n"
+            "PREVIOUS SCHEDULING VALIDATION ERRORS:\n"
+            "The previous schedule was rejected. Correct the reported "
+            "issues in the current day whenever they apply to this date "
+            "and its assigned activities.\n\n"
+            "For opening-hours conflicts:\n"
+            "- Recheck the actual calendar date and weekday.\n"
+            "- Recheck the original opening hours for that weekday.\n"
+            "- Recalculate the complete visit duration.\n"
+            "- Choose another valid time on the same date if possible.\n"
+            "- If no valid time exists, do not schedule the activity "
+            "outside opening hours. Explain the conflict.\n"
+            "- Do not change the overall activity allocation.\n\n"
+            "VALIDATION ERRORS:\n"
+            + "\n".join(f"- {issue}" for issue in previous_issues)
         )
 
     return [
@@ -1727,6 +1956,7 @@ def _calculate_activities_budget(
 def _generate_itinerary_outline(
     model: ChatOpenAI,
     planning_input: ItineraryPlanningInput,
+    currency: str,
     previous_issues: list[str] = [],
 ) -> ItineraryOutline:
 
@@ -1760,6 +1990,8 @@ def _generate_itinerary_outline(
         try:
             messages = _build_planne_outliner_generation_messages(
                 planning_input=planning_input,
+                budget=budget,
+                currency=currency,
                 previous_issues=previous_issues or None,
             )
 
@@ -1779,6 +2011,17 @@ def _generate_itinerary_outline(
 
         except Exception as attempt_error:
             previous_issues = [
+                "PREVIOUS ATTEMPT VALIDATION FEEDBACK"
+
+                "The previous itinerary outline failed validation."
+
+                "You MUST treat the following validation issues as mandatory corrections, not optional suggestions."
+
+                "Review the previous result, if applicable, identify which activities caused the budget constraint to fail, and revise the activity allocation accordingly."
+
+                "Do not simply regenerate a similar itinerary. You must make concrete changes to the selected activities, prioritising free and lower-cost alternatives while preserving the traveller's most important preferences."
+
+                "The revised outline must satisfy the budget constraint before it is returned."
                 f"Attempt {attempt} failed: {attempt_error}"
             ]
 
@@ -1802,10 +2045,11 @@ def _generate_daily_schedule(
     itinerary_outline: ItineraryOutline,
     day_outline: DayOutline,
     previous_days: list[DayPlan] | None = None,
+    previous_issues: list[str] | None = None,
 ) -> DayPlan:
     """Generate and validate one daily schedule, retrying if necessary."""
 
-    previous_issues: list[str] = []
+    previous_issues = list(previous_issues or [])
 
     structured_model = model.with_structured_output(
         DayPlan,
@@ -1870,6 +2114,107 @@ def _generate_daily_schedule(
         f"Last issues: {'; '.join(previous_issues)}"
     )
 
+def _debug_activity_prices(
+    activities: list[Activity],
+    target_currency: str | None = None,
+) -> None:
+    """Print activity pricing information for debugging."""
+
+    print("\n" + "=" * 80)
+    print("ACTIVITY PRICING DEBUG")
+    print("=" * 80)
+
+    for activity in activities:
+        print(f"\nActivity: {activity.name}")
+        print(f"ID: {activity.id}")
+        print(f"Pricing status: {activity.pricing.status if activity.pricing else None}")
+
+        if not activity.pricing:
+            print("No pricing information.")
+            continue
+
+        for option_index, option in enumerate(
+            activity.pricing.options,
+            start=1,
+        ):
+            print(f"\n  Option {option_index}")
+            print(f"  Description: {option.description}")
+            print(f"  Pricing basis: {option.pricing_basis}")
+            print(f"  Confidence: {option.confidence}")
+            print(f"  Mandatory: {option.mandatory}")
+
+            for representation in option.representations:
+                print(
+                    f"    Original: "
+                    f"{representation.minimum} - "
+                    f"{representation.maximum} "
+                    f"{representation.currency}"
+                )
+
+                print(
+                    f"    Converted: "
+                    f"{representation.converted_minimum} - "
+                    f"{representation.converted_maximum} "
+                    f"{representation.converted_currency}"
+                )
+
+                print(
+                    f"    Conversion status: "
+                    f"{representation.conversion_status}"
+                )
+
+                print(
+                    f"    Exchange rate: "
+                    f"{representation.exchange_rate}"
+                )
+
+                if target_currency:
+                    print(
+                        f"    Matches target currency "
+                        f"({target_currency}): "
+                        f"{representation.converted_currency == target_currency}"
+                    )
+
+    print("\n" + "=" * 80)
+
+
+def _get_unscheduled_activities(
+    activities: list[Activity],
+    itinerary: Itinerary,
+) -> dict[Preference, list[Activity]]:
+    """Return selected activities that were not scheduled, grouped by priority."""
+
+    scheduled_ids = {
+        item.activity_id
+        for day in itinerary.days
+        for item in day.items
+        if (
+            item.item_type == ItineraryItemType.ACTIVITY
+            and item.activity_id is not None
+        )
+    }
+
+    priority_order = [
+        Preference.ABSOLUTELY,
+        Preference.SOUNDS_GOOD,
+        Preference.MAYBE,
+    ]
+
+    unscheduled = {
+        preference: []
+        for preference in priority_order
+    }
+
+    for activity in activities:
+        if (
+            activity.id not in scheduled_ids
+            and activity.preference is not None
+        ):
+            unscheduled[activity.preference].append(activity)
+
+    return unscheduled
+
+
 def generate_itinerary(
     planning_input: ItineraryPlanningInput,
 ) -> Iterator[str | Itinerary]:
@@ -1883,7 +2228,7 @@ def generate_itinerary(
     try:
 
         previous_issues: list[str] = []
-
+        
         model = _build_chat_model()
 
         yield "Researching activity prices..."
@@ -1896,7 +2241,7 @@ def generate_itinerary(
         yield "Converting prices to your selected currency..."
 
         target_currency = (
-            planning_input.preferences.currency or "EUR"
+            planning_input.preferences.currency.split(" - ")[0].strip() or "EUR"
         ).upper()
 
         converted_activities = convert_activity_pricing(
@@ -1908,25 +2253,64 @@ def generate_itinerary(
             update={"activities": converted_activities}
         )
 
+        review: _ItineraryReview | None = None
+        itinerary: Itinerary | None = None
+
         for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1 + 2):
                 
             try :
 
                 logger.info(
-                    f'''Starting the distribution of activities, attempt {attempt}
-                    {MAX_GENERATION_ATTEMPTS}. \n
+                    f'''Starting activity distribution, attempt {attempt}/
+                    {MAX_GENERATION_ATTEMPTS + 2}. \n
                     Planning the distribution of activities across your trip'''
                 )
                 # 1. Generate and validate the complete activity allocation.
-                yield (f'''Starting the distribution of activities, attempt {attempt}
-                                {MAX_GENERATION_ATTEMPTS}. \n
+                yield (f'''Starting activity distribution, attempt {attempt}/
+                                {MAX_GENERATION_ATTEMPTS + 2}. \n
                                 Planning the distribution of activities across your trip''')
 
                 itinerary_outline = _generate_itinerary_outline(
                     model=model,
                     planning_input=planning_input,
+                    currency = target_currency,
                     previous_issues = previous_issues,
                 )
+
+                print("#...........................")
+
+                print("\n### ACTIVITY DISTRIBUTION - debbuging ###")
+
+                activities_by_id = {
+                    activity.id: activity
+                    for activity in planning_input.activities
+                }
+
+                for day in itinerary_outline.days:
+                    print(f"\nDate: {day.date}")
+
+                    for activity_id in day.activity_ids:
+                        activity = activities_by_id.get(activity_id)
+
+                        if activity is None:
+                            print(f"  Activity ID not found: {activity_id}")
+                            continue
+
+                        print(
+                            f"  {activity.name} | "
+                            f"ID: {activity.id} | "
+                            f"Status: {activity.pricing.status if activity.pricing else 'No pricing'}"
+                        )
+
+                        _debug_activity_prices(
+                            [activity],
+                            target_currency,
+                        )
+
+                print("#..................")
+
+                
+
 
                 # 2. Generate each daily schedule independently.
                 generated_days: list[DayPlan] = []
@@ -1948,6 +2332,7 @@ def generate_itinerary(
                         itinerary_outline=itinerary_outline,
                         day_outline=day_outline,
                         previous_days=generated_days,
+                        previous_issues=previous_issues,
                     )
 
                     generated_days.append(day_plan)
@@ -1973,6 +2358,11 @@ def generate_itinerary(
                     planning_input=planning_input,
                 )
 
+                if itinerary is None:
+                    raise ItineraryGenerationError(
+                        "Could not generate a valid itinerary after all attempts."
+                    )
+
                 # 5. Perform the final semantic review.
                 yield "Reviewing itinerary consistency..."
 
@@ -1983,14 +2373,31 @@ def generate_itinerary(
                 )
 
                 if not review.is_valid:
-                    raise ItineraryGenerationError (review.issues)
+                    previous_issues = review.issues
+                    raise ItineraryGenerationError(
+                        "; ".join(review.issues)
+                    )
 
                 
             
             except ItineraryGenerationError as issue:
-                previous_issues = [
-                    f"Attempt {attempt} failed: {issue}"
-                ]
+                if review is not None and not review.is_valid:
+                    previous_issues = ("PREVIOUS ATTEMPT VALIDATION FEEDBACK"
+
+                "The previous itinerary outline failed validation."
+
+                "You MUST treat the following validation issues as mandatory corrections, not optional suggestions."
+
+                "Review the previous result, if applicable, identify which activities caused the budget constraint to fail, and revise the activity allocation accordingly."
+
+                "Do not simply regenerate a similar itinerary. You must make concrete changes to the selected activities, prioritising free and lower-cost alternatives while preserving the traveller's most important preferences."
+
+                "The revised outline must satisfy the budget constraint before it is returned."
+                f"error message: {review.issues} "
+                    )
+                else:
+                    # Keep outline or other generation errors separate.
+                    previous_issues = [str(issue)]
     
                 logger.warning(
                     f'''Itinerary generation failed 
@@ -2001,6 +2408,12 @@ def generate_itinerary(
             else:
                 if review.is_valid:
                     break
+
+        if itinerary is None or review is None:
+            raise ItineraryGenerationError(
+                "Could not generate a valid itinerary after all attempts. "
+                + "; ".join(previous_issues)
+            )
 
         if not review.is_valid:
             raise ItineraryGenerationError(
@@ -2015,7 +2428,11 @@ def generate_itinerary(
             sum(len(day.items) for day in itinerary.days),
         )
 
-        yield itinerary
+        unscheduled = _get_unscheduled_activities(
+        planning_input.activities,
+        itinerary)
+
+        yield itinerary, unscheduled
 
     except ItineraryGenerationError:
         logger.exception(
