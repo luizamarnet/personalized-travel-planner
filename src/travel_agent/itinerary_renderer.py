@@ -671,7 +671,7 @@ def render_itinerary_html(
 
     if minimum is not None or maximum is not None:
         if minimum is not None and maximum is not None:
-            if minimum == maximum:
+            if (minimum == maximum) or (minimum>maximum):
                 cost_text = _format_price(minimum)
             else:
                 cost_text = (

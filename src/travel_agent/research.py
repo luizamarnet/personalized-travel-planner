@@ -553,33 +553,9 @@ def search_activities(
     - special_notes
     - source_url
 
-    FOOD AND DINING EXPERIENCES:
-
-    If food-related places and experiences that can serve as
-    alternatives to regular meals in the itinerary are identified, they should be marked as item type MEAL.
-
-    Examples include:
-    - Restaurants and traditional eateries
-    - Cafés, bakeries and confectioneries
-    - Food markets and gastronomic halls
-    - Traditional food experiences
-    - Other food-related establishments worth visiting.
-
-    For these suggestions:
-    - Set type = "meal".
-    - Assign an appropriate meal_type:
-      "breakfast", "lunch", "snack", or "dinner".
-    - Consider the establishment's typical offering and the
-      experience it provides when assigning meal_type.
-    - Include only places that can reasonably replace a meal
-      or snack in the itinerary.
-
-    For other tourist and leisure experiences:
-    - Set type = "activity".
-    - Set meal_type = null.
-
-    A food-related place must not be classified as an activity
-    simply because it is famous or historically significant.
+    Do not include meal related activities, unless they are very turistic, such as food markets, famous chocolate rooms, and so on. 
+    If this food related activity can replace a meal, suggested_item_type="meal", otherwise suggested_item_type="activity". 
+    
 
     RESEARCH RULES:
 
@@ -679,14 +655,6 @@ def search_activities(
 
                 Extract tourist activities from the provided research.
                 Follow the ActivityExtraction schema strictly.
-
-                Classification rules:
-                - Use type = "activity" for tourist and leisure activities.
-                - Use type = "meal" for food-related places and experiences
-                that can replace a regular meal or snack.
-                - For meals, assign meal_type as one of:
-                "breakfast", "lunch", "snack", or "dinner".
-                - For activities, meal_type must be null.
 
                 Never invent missing information.
                 Use only information supported by the research.

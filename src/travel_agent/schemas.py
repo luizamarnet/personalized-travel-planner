@@ -151,6 +151,11 @@ class ActivityData(BaseModel):
     category: str
     location: str | None = None
 
+    suggested_item_type: Literal[
+        "activity",
+        "meal",
+    ] = "activity"
+
     estimated_duration_hours: float | None = Field(
         default=None,
         gt=0,
