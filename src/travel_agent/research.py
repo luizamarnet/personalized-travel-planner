@@ -9,31 +9,27 @@ import logging
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
-#from openai import AzureOpenAI
-#from tavily import TavilyClient
-
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-#from langchain.chat_models import init_chat_model
-from langchain_azure_ai.tools.builtin import WebSearchTool
-from azure.identity import DefaultAzureCredential, get_bearer_token_provider
-from langchain_core.messages import SystemMessage, HumanMessage
 
-from travel_agent.schemas import Activity, ActivityData, ActivityEnrichmentData, ActivityEnrichmentResult, ActivityExtraction
-
-
+from travel_agent.schemas import (
+    Activity,
+    ActivityData,
+    ActivityEnrichmentData,
+    ActivityEnrichmentResult,
+    ActivityExtraction,
+)
 
 logger = logging.getLogger(__name__)
 
 load_dotenv()
-
-
-credential = DefaultAzureCredential()
 
 
 MAX_IMAGE_SIZE = 8 * 1024 * 1024  # 8 MB
@@ -47,7 +43,120 @@ IMAGE_EXTENSIONS = {
 
 
 class ResearchConfigurationError(RuntimeError):
-    """Raised when required search or Azure OpenAI settings are missing."""
+    """Raised when required DeepSeek research settings are missing."""
+
+
+def _deepseek_web_research(system_prompt: str, user_prompt: str) -> str:
+    """Research using DeepSeek's server-side web search and URL-reading tools."""
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise ResearchConfigurationError("DEEPSEEK_API_KEY is required for web research.")
+
+    response = requests.post(
+        "https://api.deepseek.com/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": "deepseek-flash",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0,
+            "thinking": {"type": "enabled"},
+            "tools": [
+                {"type": "deepseek_web_search"},
+                {"type": "deepseek_read_url"},
+            ],
+        },
+        timeout=(10, 120),
+    )
+    response.raise_for_status()
+    payload = response.json()
+
+    if not isinstance(payload, dict):
+        raise TypeError("DeepSeek web research returned an invalid response.")
+    if payload.get("error"):
+        raise RuntimeError(f"DeepSeek web research failed: {payload['error']}")
+
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("DeepSeek web research returned no completion choices.")
+
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        raise RuntimeError(
+            "DeepSeek web research was truncated at the output limit; "
+            "reduce the requested result count or increase the model output limit."
+        )
+
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise TypeError("DeepSeek web research returned no assistant message.")
+
+    search_performed = False
+    server_tool_calls = message.get("server_tool_calls", [])
+    if isinstance(server_tool_calls, list):
+        for step in server_tool_calls:
+            if not isinstance(step, dict):
+                continue
+            calls = step.get("calls", [])
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict) or call.get("type") != "deepseek_web_search":
+                    continue
+                action = call.get("action")
+                if (
+                    call.get("status") == "completed"
+                    and isinstance(action, dict)
+                    and action.get("type") == "search"
+                ):
+                    search_performed = True
+                    break
+            if search_performed:
+                break
+
+    if not search_performed:
+        raise RuntimeError("DeepSeek did not return completed web search results.")
+
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("DeepSeek web research returned no textual results.")
+
+    citations_by_end: dict[int, list[str]] = {}
+    annotations = message.get("annotations", [])
+    if isinstance(annotations, list):
+        for annotation in annotations:
+            if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
+                continue
+            citation = annotation.get("url_citation")
+            if not isinstance(citation, dict):
+                continue
+            url = citation.get("url")
+            start_index = annotation.get("start_index")
+            end_index = annotation.get("end_index")
+            if (
+                not isinstance(url, str)
+                or not url.startswith(("https://", "http://"))
+                or not isinstance(start_index, int)
+                or not isinstance(end_index, int)
+                or not 0 <= start_index <= end_index <= len(content)
+            ):
+                continue
+
+            title = citation.get("title")
+            label = title if isinstance(title, str) and title else url
+            citation_note = f" [Source: {label} ({url})]"
+            citations_by_end.setdefault(end_index, []).append(citation_note)
+
+    for end_index in sorted(citations_by_end, reverse=True):
+        notes = "".join(dict.fromkeys(citations_by_end[end_index]))
+        content = content[:end_index] + notes + content[end_index:]
+
+    return content
 
 
 def _as_url_list(images: list[Any]) -> list[str]:
@@ -307,8 +416,6 @@ def enriched_activity(
     if not activities:
         return []
 
-    research_model = model.bind_tools([WebSearchTool()])
-
     activity_list = "\n".join(
         f"- ID: {activity.id} | Name: {activity.name}"
         for activity in activities
@@ -318,6 +425,7 @@ def enriched_activity(
     You are an experienced travel researcher.
 
     Research ALL the activities provided.
+    Use DeepSeek's web search and URL-reading tools to consult current sources.
 
     Instructions:
     - Use reliable sources whenever available.
@@ -327,6 +435,11 @@ def enriched_activity(
     - Ensure information refers to the exact attraction.
     - Keep information about each attraction separate.
     - Do not omit any requested activity.
+    - For source_url, use a page dedicated to that exact attraction.
+    - Do not use roundups, listicles, city guides, category pages, or homepages
+      that discuss several attractions.
+    - Never reuse one source_url for different activities.
+    - If no attraction-specific source is found, use None.
 
     Investigate:
     - Location and address
@@ -346,27 +459,18 @@ def enriched_activity(
     Be conservative with estimated prices and durations.
     """
 
-    research_result = research_model.invoke([
-        SystemMessage(content=research_prompt),
-        HumanMessage(content=f"""
-            Destination: {destination}
+    research_text = _deepseek_web_research(
+        research_prompt,
+        f"""
+        Destination: {destination}
 
-            Research these activities individually:
+        Research these activities individually:
 
-            {activity_list}
+        {activity_list}
 
-            Clearly associate every finding with its activity ID.
-        """),
-    ])
-
-    research_text = "\n\n".join(
-        block["text"]
-        for block in research_result.content
-        if block.get("type") == "text" and block.get("text")
+        Clearly associate every finding with its activity ID.
+        """,
     )
-
-    if not research_text:
-        raise ValueError("Research returned no textual results.")
 
     logger.info(
         "Research text length: %d characters",
@@ -381,10 +485,15 @@ def enriched_activity(
 
     batch_size = 2
     extracted_by_id: dict[str, ActivityEnrichmentData] = {}
+    batches = [
+        (start // batch_size + 1, activities[start:start + batch_size])
+        for start in range(0, len(activities), batch_size)
+    ]
 
-    for start in range(0, len(activities), batch_size):
-        batch = activities[start:start + batch_size]
-
+    def extract_batch(
+        batch_number: int,
+        batch: list[ActivityData],
+    ) -> tuple[int, set[str], dict[str, Any]]:
         batch_ids = {activity.id for activity in batch}
 
         batch_description = "\n".join(
@@ -394,8 +503,8 @@ def enriched_activity(
 
         logger.info(
             "Extracting activity enrichment batch %d/%d.",
-            start // batch_size + 1,
-            (len(activities) + batch_size - 1) // batch_size,
+            batch_number,
+            len(batches),
         )
 
         extraction_result = extraction_model.invoke([
@@ -412,6 +521,11 @@ def enriched_activity(
                 - Do not mix information between attractions.
                 - Use only information supported by the research.
                 - Use null for unavailable optional fields.
+                - source_url must be a page dedicated to that exact attraction.
+                - Reject roundups, listicles, city guides, category pages, and
+                  homepages covering multiple attractions.
+                - Do not reuse a source_url for another activity; use null if
+                  no attraction-specific page is cited.
                 - Keep opening hours concise but include each weekday
                   when the information is available.
             """),
@@ -425,32 +539,47 @@ def enriched_activity(
                 {research_text}
             """),
         ])
+        return batch_number, batch_ids, extraction_result
 
-        raw = extraction_result["raw"]
-        parsed = extraction_result["parsed"]
-
-        logger.info(
-            "Batch extraction metadata: %s",
-            raw.response_metadata,
+    with ThreadPoolExecutor(max_workers=min(4, len(batches))) as executor:
+        batch_results = executor.map(
+            lambda item: extract_batch(*item),
+            batches,
         )
 
-        if parsed is None:
-            raise ValueError(
-                "Activity enrichment extraction failed for batch "
-                f"{start // batch_size + 1}. "
-                f"Finish reason: "
-                f"{raw.response_metadata.get('finish_reason')}"
+        for batch_number, batch_ids, extraction_result in batch_results:
+            raw = extraction_result["raw"]
+            parsed = extraction_result["parsed"]
+
+            logger.info(
+                "Batch extraction metadata: %s",
+                raw.response_metadata,
             )
 
-        for extracted in parsed.activities:
-            if extracted.id not in batch_ids:
-                logger.warning(
-                    "Ignoring unexpected activity ID: %s",
-                    extracted.id,
+            if parsed is None:
+                raise ValueError(
+                    "Activity enrichment extraction failed for batch "
+                    f"{batch_number}. "
+                    f"Finish reason: "
+                    f"{raw.response_metadata.get('finish_reason')}"
                 )
-                continue
 
-            extracted_by_id[extracted.id] = extracted
+            for extracted in parsed.activities:
+                if extracted.id not in batch_ids:
+                    logger.warning(
+                        "Ignoring unexpected activity ID: %s",
+                        extracted.id,
+                    )
+                    continue
+
+                extracted_by_id[extracted.id] = extracted
+
+    source_url_counts: dict[str, int] = {}
+    for extracted in extracted_by_id.values():
+        if extracted.source_url:
+            source_url_counts[extracted.source_url] = (
+                source_url_counts.get(extracted.source_url, 0) + 1
+            )
 
     enriched_activities = []
 
@@ -458,7 +587,7 @@ def enriched_activity(
         extracted = extracted_by_id.get(original.id)
 
         if extracted is None:
-            enriched_activities.append(original)
+            enriched_activities.append(original.model_copy(update={"source_url": None}))
             continue
 
         enriched_data = extracted.model_dump(
@@ -466,6 +595,14 @@ def enriched_activity(
             exclude_none=True,
             exclude={"id"},
         )
+        source_url = extracted.source_url
+        if source_url and source_url_counts[source_url] > 1:
+            logger.warning(
+                "Ignoring a source URL reused for multiple activities: %s",
+                source_url,
+            )
+            source_url = None
+        enriched_data["source_url"] = source_url
 
         enriched_activities.append(
             ActivityData.model_validate({
@@ -559,14 +696,17 @@ def search_activities(
 
     RESEARCH RULES:
 
+    Use DeepSeek's web search and URL-reading tools before drafting the results.
     1. Use only information supported by reliable sources.
-    2. Copy source_url exactly from a consulted source.
-    3. Never invent URLs, prices, opening hours, addresses, or facts.
-    4. Use null when information is unavailable.
-    5. Prefer distinct and interesting activities.
-    6. Avoid generic suggestions such as walking around the city.
-    7. Suggest one specific location per activity.
-    8. Write short descriptions and concise special notes.
+    2. For source_url, use a page dedicated to that exact attraction, not a roundup
+       or city guide covering several activities. Use null if no such page is found.
+    3. Copy source_url exactly from a consulted source.
+    4. Never invent URLs, prices, opening hours, addresses, or facts.
+    5. Use null when information is unavailable.
+    6. Prefer distinct and interesting activities.
+    7. Avoid generic suggestions such as walking around the city.
+    8. Suggest one specific location per activity.
+    9. Write short descriptions and concise special notes.
 
     USER PREFERENCES:
 
@@ -590,37 +730,26 @@ def search_activities(
     Food & Drinks, Entertainment, Shopping, Local Experiences,
     or Seasonal Activities.
 
-    - Return up to {max_results} distinct activities.
-    - Provide enough options for the user to choose from.
-    - Prioritize variety across different categories and experiences.
-    - Do not reduce the number of activities just to produce a shorter response.
+    - Aim for {max_results} distinct activities; this is a broad catalog, not a top-10 list.
+    - Search across multiple themes: landmarks, museums, parks, beaches, markets, neighborhoods,
+      viewpoints, cultural venues, tours, and day trips.
+    - Do not stop after the first search result page or one popular-activities article.
+    - Include only specific, distinct, source-supported activities. If fewer than {max_results}
+      can be verified, return all verified results rather than inventing or padding.
     """
 
     
-    research_model = model.bind_tools([WebSearchTool()])
-
     print("destination")
     print(destination)
     print("json.dumps(preferences, indent=2, ensure_ascii=False)")
     print(json.dumps(preferences, indent=2, ensure_ascii=False))
 
-    messages = [
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=f"""
-            f"Research activities in: {destination}\n\n"
-            f"Preferences and personal travel information:\n"
-            f"{json.dumps(preferences, indent=2, ensure_ascii=False)}"
-        """)
-    ]
+    research_text = _deepseek_web_research(
+        system_prompt,
+        f"""Research activities in: {destination}
 
-    
-    research_result = research_model.invoke(messages)
-
-    # Keep only the actual research text, excluding reasoning and tool blocks.
-    research_text = "\n\n".join(
-        block.get("text", "")
-        for block in research_result.content
-        if block.get("type") == "text" and block.get("text")
+Preferences and personal travel information:
+{json.dumps(preferences, indent=2, ensure_ascii=False)}""",
     )
     logger.info("Extracted research_text length: %s", len(research_text))
     logger.info("Extracted research_text preview: %r", research_text[:3000])
