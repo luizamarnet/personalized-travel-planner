@@ -570,7 +570,7 @@ def _render_activity_card(
         for note in activity.get("special_notes", [])
     ]
     safe_source = html.escape(
-        activity.get("source_url", "Not identified"),
+        activity.get("source_url") or "",
         quote=True,
     )
 
